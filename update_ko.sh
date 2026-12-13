@@ -107,7 +107,11 @@ esac
 #     matches. Best-effort; only acts if an initrd exists AND contains cp210x.
 initrd="/boot/initrd.img-$KREL"
 if command -v update-initramfs >/dev/null 2>&1 && [[ -f "$initrd" ]]; then
-    if lsinitramfs "$initrd" 2>/dev/null | grep -qE "(^|/)${MODULE_NAME}\.ko(\.xz)?$"; then
+    # Capture the listing first: piping into `grep -q` under pipefail fails on a
+    # match (grep exits early, lsinitramfs errors) and silently skips the rebuild.
+    initrd_files="$(lsinitramfs "$initrd" 2>/dev/null)" \
+        || echo "WARN: could not list $initrd; rebuild it with: update-initramfs -u -k $KREL" >&2
+    if grep -qE "(^|/)${MODULE_NAME}\.ko(\.xz)?$" <<<"$initrd_files"; then
         echo ">> cp210x found in initramfs; rebuilding $initrd"
         update-initramfs -u -k "$KREL"
     fi
