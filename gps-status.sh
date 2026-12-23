@@ -6,10 +6,13 @@
 # quality, PPS pulses, chrony/PPS time accuracy (live + from chrony logs),
 # which antenna the module is using, and power / supply health.
 #
-# Usage:  ./gps-status.sh [-t SECONDS] [--no-antenna] [--show-position]
+# Usage:  ./gps-status.sh [-t SECONDS] [--no-antenna] [--show-position] [--color|--no-color]
 #   -t, --seconds N    sampling window for fix/satellites/PPS (default 15)
 #   --no-antenna       skip the antenna query (see note below)
 #   --show-position    also print latitude/longitude (hidden by default)
+#   --color, --no-color  force colour on/off (default: on when writing to a
+#                      terminal, off when piped; NO_COLOR is honoured; use
+#                      --color with 'less -R' to page coloured output)
 #   GPS_DEV=/dev/ttyUSBx  override the serial device (default /dev/ttyUSB0)
 #
 # Needs no sudo. Takes about SECONDS + 22 s (antenna query adds ~10 s).
@@ -19,24 +22,37 @@
 # seconds and switches it off again ("$CDCMD,33,0*7D"), also on Ctrl-C.
 # Nothing is written to flash; it does not touch the clock or PPS.
 #
-# Every result line starts with [OK] [INFO] [WARN] or [FAIL]; WARN/FAIL lines
-# are repeated in the summary at the end. Exit status: 0 all fine, 1 warnings,
-# 2 failures.
+# Every result line starts with a tag and is coloured as a whole line:
+#   [OK]   green   good / best quality
+#   [FAIR] yellow  intermediate quality (fine, not counted as a problem)
+#   [WARN] yellow  needs attention
+#   [FAIL] red     error
+#   [INFO] cyan tag, neutral
+# Per-satellite table: [S+] green strong (>=35 dB-Hz), [S~] yellow fair (25-35),
+# [S-] red weak (<25), [S0] grey not received. Satellites below 20 deg elevation
+# are judged 5 dB more leniently (their signal is naturally weaker).
+# WARN/FAIL lines are repeated in the summary. Exit status: 0 fine (FAIR is
+# fine), 1 warnings, 2 failures.
 
 set -uo pipefail
 
-SECS=15; ANT=1; POS=0; DEV="${GPS_DEV:-/dev/ttyUSB0}"
-usage() { sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'; }
+SECS=15; ANT=1; POS=0; COLOR=auto; DEV="${GPS_DEV:-/dev/ttyUSB0}"
+usage() { sed -n '3,/^$/{/^$/!p}' "$0" | sed 's/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
     case "$1" in
         -t|--seconds)    SECS="${2:?missing seconds}"; shift 2 ;;
         --no-antenna)    ANT=0; shift ;;
         --show-position) POS=1; shift ;;
+        --color)         COLOR=1; shift ;;
+        --no-color)      COLOR=0; shift ;;
         -h|--help)       usage; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
 case "$SECS" in ''|*[!0-9]*) echo "seconds must be a whole number" >&2; exit 2 ;; esac
+if [ "$COLOR" = auto ]; then
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then COLOR=1; else COLOR=0; fi
+fi
 
 TMP="$(mktemp -d)"; OUT="$TMP/report.txt"; ANT_ON=0
 cleanup() {
@@ -47,10 +63,20 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 paint() {
-    if [ -t 1 ]; then
-        sed -e $'s/^\\[OK\\]/\033[32m[OK]\033[0m/' -e $'s/^\\[INFO\\]/\033[36m[INFO]\033[0m/' \
-            -e $'s/^\\[WARN\\]/\033[33m[WARN]\033[0m/' -e $'s/^\\[FAIL\\]/\033[31m[FAIL]\033[0m/' \
-            -e $'s/^== \\(.*\\) ==$/\033[1m== \\1 ==\033[0m/'
+    if [ "$COLOR" = 1 ]; then
+        awk 'BEGIN { G="\033[32m"; Y="\033[33m"; R="\033[31m"; C="\033[36m"; D="\033[90m"; B="\033[1m"; Z="\033[0m"; last="" }
+        {
+            c = ""
+            if ($0 ~ /^\[(OK|S\+)\]/) c = G
+            else if ($0 ~ /^\[(FAIR|WARN|S~)\]/) c = Y
+            else if ($0 ~ /^\[(FAIL|S-)\]/) c = R
+            else if ($0 ~ /^\[S0\]/) c = D
+            else if ($0 ~ /^== /) c = B
+            else if ($0 ~ /^[ \t]/ && last != "") c = last
+            if ($0 ~ /^\[INFO\]/) { print C "[INFO]" Z substr($0, 7); last = "" }
+            else if (c != "") { print c $0 Z; if ($0 !~ /^[ \t]/) last = c }
+            else { print; last = "" }
+        }'
     else cat; fi
 }
 sec() { printf '\n== %s ==\n' "$1"; }
@@ -62,6 +88,7 @@ report() {
     row INFO "now: $(date '+%F %T %Z')  ($(date -u '+%T') UTC)"
     row INFO "uptime: $(uptime -p)  (booted $(uptime -s))"
     row INFO "kernel: $(uname -r)"
+    row INFO "legend: green = good, yellow = intermediate / needs attention, red = error, grey = no signal"
 
     # -------------------------------------------------------------- services
     sec "Services"
@@ -118,9 +145,19 @@ report() {
 
         python3 -I - "$TMP/w.json" "$SECS" "$POS" <<'PY'
 import json, sys, statistics as st, math
+sys.stdout.reconfigure(encoding="utf-8")
 path, secs, showpos = sys.argv[1], float(sys.argv[2]), sys.argv[3] == "1"
 def row(l, t): print(f"[{l}] {t}")
 def sec(t): print(f"\n== {t} ==")
+def band(ss, el):
+    adj = 5 if 0 < el < 20 else 0
+    if ss <= 0: return "S0"
+    if ss >= 35 - adj: return "S+"
+    if ss >= 25 - adj: return "S~"
+    return "S-"
+def bar(ss, w=20):
+    n = int(round(min(max(ss, 0), 50) / 50 * w))
+    return "█" * n + "░" * (w - n)
 sky, tpv, dev, dop = [], [], None, {}
 for l in open(path, errors="replace"):
     try: o = json.loads(l)
@@ -165,7 +202,7 @@ else:
     used = [s for s in sats if s.get("used")]
     rec = [s for s in sats if s.get("ss", 0) > 0]
     uu = [sum(1 for s in o["satellites"] if s.get("used")) for o in sky]
-    lvl = "OK" if len(used) >= 8 else ("WARN" if len(used) >= 5 else "FAIL")
+    lvl = "OK" if len(used) >= 8 else ("FAIR" if len(used) >= 5 else ("WARN" if len(used) >= 4 else "FAIL"))
     row(lvl, f"{len(sats)} seen, {len(rec)} received (signal > 0), {len(used)} used in the fix   (used over window: min {min(uu)}, max {max(uu)})")
     gn = {0: "GPS", 1: "SBAS", 2: "Galileo", 3: "BeiDou", 5: "QZSS", 6: "GLONASS"}
     by = {}
@@ -175,18 +212,27 @@ else:
         txt = f"  {g:8s} seen {len(v):2d}  received {len(r):2d}  used {len(u):2d}"
         if u: txt += f"   signal(used) avg {st.mean(s['ss'] for s in u):.1f} max {max(s['ss'] for s in u):.0f} dB-Hz"
         row("INFO", txt)
+    row("INFO", f"  {'satellite':<12s}{'elev':>6s}{'azim':>6s}{'dB-Hz':>7s}  {'signal (0-50 dB-Hz)':<22s}status")
+    for s_ in sorted(sats, key=lambda x: (-x.get("ss", 0), x.get("PRN", 0))):
+        ss = s_.get("ss", 0); el = s_.get("el", 0); az = s_.get("az", 0)
+        name = gn.get(s_.get("gnssid"), "?") + " " + str(s_.get("PRN", "?"))
+        status = "used in fix" if s_.get("used") else ("received, not used" if ss > 0 else "not received")
+        row(band(ss, el), f"  {name:<12s}{el:>5.0f}°{az:>5.0f}°{ss:>7.0f}  {bar(ss)}  {status}")
+    row("INFO", "  table: green >=35 dB-Hz strong, yellow 25-35 fair, red <25 weak, grey not received (below 20 deg elevation judged 5 dB more leniently)")
     if dop:
-        h = dop.get("hdop"); lv = "OK" if h is not None and h <= 2 else ("WARN" if h is not None and h <= 5 else "FAIL")
+        h = dop.get("hdop"); lv = "OK" if h is not None and h <= 2 else ("FAIR" if h is not None and h <= 5 else "WARN")
         row(lv, "DOP (lower is better; HDOP <2 good): " + "  ".join(f"{k.upper()} {v:.2f}" for k, v in dop.items()))
     if used:
         au = st.mean(s["ss"] for s in used)
-        lv = "OK" if au >= 35 else ("INFO" if au >= 28 else "WARN")
-        row(lv, f"signal strength of used satellites: avg {au:.1f} dB-Hz  (>=35 strong, 28-35 moderate, <28 weak)")
+        lv = "OK" if au >= 35 else ("FAIR" if au >= 28 else "WARN")
+        cnt = {"S+": 0, "S~": 0, "S-": 0}
+        for s_ in used: cnt[band(s_.get("ss", 0), s_.get("el", 0)).replace("S0", "S-")] += 1
+        row(lv, f"signal strength of used satellites: avg {au:.1f} dB-Hz  ({cnt['S+']} strong, {cnt['S~']} fair, {cnt['S-']} weak; average >=35 good, 28-35 fair, <28 weak)")
     hi = [s for s in sats if s.get("el", 0) >= 45 and s.get("ss", 0) > 0]
     lo = [s for s in sats if 0 < s.get("el", 0) < 20 and s.get("ss", 0) > 0]
     if hi:
         ah = st.mean(s["ss"] for s in hi)
-        lv = "OK" if ah >= 40 else ("INFO" if ah >= 35 else "WARN")
+        lv = "OK" if ah >= 40 else ("FAIR" if ah >= 30 else "WARN")
         row(lv, f"high satellites (>=45 deg, n={len(hi)}): avg {ah:.1f} dB-Hz  -> best indicator of antenna/placement (clear-sky active antenna: ~40+)")
     if lo: row("INFO", f"low satellites (<20 deg, n={len(lo)}): avg {st.mean(s['ss'] for s in lo):.1f} dB-Hz")
     blocked = [s for s in sats if s.get("el", 0) >= 30 and s.get("ss", 0) == 0]
@@ -254,7 +300,7 @@ else:
     if age > 120: row("FAIL", f"last PPS clock update was {age/60:.0f} min ago - PPS not disciplining the clock now")
     else:
         d = (last - start).total_seconds()
-        row("OK" if d > 300 else "INFO", f"continuously locked to PPS for {d/3600:.1f} h (since {start:%F %T} UTC)" + ("" if d > 300 else "  (still settling: first 5 min are noisy)"))
+        row("OK" if d > 300 else "FAIR", f"continuously locked to PPS for {d/3600:.1f} h (since {start:%F %T} UTC)" + ("" if d > 300 else "  (still settling: first 5 min are noisy)"))
     # stats exclude the first 5 min after each (re)lock
     seg = []; s0 = None; prev = None
     for t, o in rows:
@@ -266,7 +312,7 @@ else:
         return len(v), v[len(v)//2], v[int(.95*len(v))], v[-1]
     for h, name in ((1, "last hour"), (24, "last 24 h"), (24*7, "last week")):
         r = stats(h)
-        if r: row("OK" if r[2] < 10e-6 else "WARN", f"PPS clock offset, {name}: median {r[1]*1e6:.2f} us, 95% within {r[2]*1e6:.1f} us, worst {r[3]*1e6:.1f} us  (n={r[0]})")
+        if r: row("OK" if r[2] < 10e-6 else ("FAIR" if r[2] < 50e-6 else "WARN"), f"PPS clock offset, {name}: median {r[1]*1e6:.2f} us, 95% within {r[2]*1e6:.1f} us, worst {r[3]*1e6:.1f} us  (n={r[0]})")
         else: row("INFO", f"PPS clock offset, {name}: not enough settled data")
 PY
 
@@ -333,11 +379,13 @@ report 2>&1 | tee "$OUT" | paint
 problems="$(grep -E '^\[(WARN|FAIL)\]' "$OUT" || true)"
 {
     printf '\n== Summary ==\n'
-    if [ -z "$problems" ]; then echo "[OK] all checks passed"
+    if [ -z "$problems" ]; then echo "[OK] no warnings or failures"
     else
         nf="$(grep -c '^\[FAIL\]' <<<"$problems" || true)"; nw="$(grep -c '^\[WARN\]' <<<"$problems" || true)"
         echo "[INFO] $nf failure(s), $nw warning(s):"; echo "$problems"
     fi
+    nfair="$(grep -c '^\[FAIR\]' "$OUT" || true)"
+    [ "${nfair:-0}" -gt 0 ] && echo "[FAIR] $nfair intermediate reading(s) (yellow [FAIR] lines above) - acceptable, not counted as problems"
 } | paint
 
 if grep -q '^\[FAIL\]' "$OUT"; then exit 2; elif grep -q '^\[WARN\]' "$OUT"; then exit 1; fi
